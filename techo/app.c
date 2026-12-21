@@ -25,6 +25,10 @@
  * can absorb a group of replies while the single core finishes a hard one.
  * Once full, a capture shaped like a reply displaces a less promising one. */
 enum { QUEUE_DEPTH=BACKLOG_DEPTH, UNCHECKED=4 };
+/* The radio triggers when a 60 us average rises this many half-dB codes
+ * above the calibrated floor. Every reply decoded on the RAK4630 cleared
+ * 11 dB. 6 dB skips about 60% of the background bursts that 2.5 dB let in. */
+enum { TRIGGER_DEFAULT=12, TRIGGER_MIN=5, TRIGGER_MAX=40 };
 /* Advances only when both the fresh queue and the deferred passes are idle. */
 static atomic_uint idle_polls;
 static QueueHandle_t results, pages;
@@ -35,7 +39,8 @@ static QueueHandle_t results, pages;
 static Backlog backlog;
 static SemaphoreHandle_t waiting;
 static atomic_uint requested=DEFAULT_HZ, applied, failed, bursts, polls, retries, dropped;
-static atomic_uint filtered, deferred, evicted;
+static atomic_uint filtered, deferred, evicted, trigger=TRIGGER_DEFAULT;
+static unsigned armed_trigger;   /* Radio task: the margin of the current threshold. */
 static atomic_int radio_error, decoder_ok;
 static atomic_bool ready, watching, painted;
 static Scope scope;
@@ -104,6 +109,8 @@ static int arm(Capture *c) {
         } else c->dial_hz=hz;
     }
     int err=radio_calibrate(&c->floor,&c->threshold);
+    armed_trigger=atomic_load(&trigger);
+    c->threshold=c->floor>armed_trigger ? c->floor-armed_trigger : 1;
     if (!err) err=radio_arm(c->threshold);
     if (!err) atomic_store(&applied,c->dial_hz);
     return err;
@@ -157,7 +164,8 @@ static int receive(void) {
             scope_sample(&scope,c.dial_hz,now,level,state==SCAN_COMPLETE?&c:NULL);
             taskEXIT_CRITICAL();
         }
-        bool recalibrate=c.dial_hz!=atomic_load(&requested) || now-calibrated>=60000;
+        bool recalibrate=c.dial_hz!=atomic_load(&requested) || now-calibrated>=60000 ||
+                         armed_trigger!=atomic_load(&trigger);
         /* On an ordinary capture the radio can start listening again while
          * we decide what goes in the queue. On a retune, queue the old
          * capture before arm() overwrites its frequency and noise floor. */
@@ -295,14 +303,15 @@ static void key(Key k) {
 }
 
 static void print_status(void) {
-    char msg[448];
-    snprintf(msg,sizeof(msg),"SXSTATUS %08"PRIx32" ready=%d selftest=%d bursts=%u polls=%u queue_full=%u evicted=%u filtered=%u deferred_drops=%u idle_polls=%u retries=%u error=%d log=%d oled=%d dial=%u saved=%u menu=%d heap=%d usb=%d adc_mv=%u quiet_s=%lu stream=%s\n",
+    char msg[464];
+    unsigned margin=atomic_load(&trigger);
+    snprintf(msg,sizeof(msg),"SXSTATUS %08"PRIx32" ready=%d selftest=%d bursts=%u polls=%u queue_full=%u evicted=%u filtered=%u deferred_drops=%u idle_polls=%u retries=%u error=%d log=%d oled=%d dial=%u saved=%u menu=%d heap=%d usb=%d adc_mv=%u quiet_s=%lu stream=%s trigger_db=%u.%u\n",
         boot,(int)atomic_load(&ready),atomic_load(&decoder_ok),atomic_load(&bursts),
         atomic_load(&polls),atomic_load(&dropped),atomic_load(&evicted),atomic_load(&filtered),atomic_load(&deferred),atomic_load(&idle_polls),
         atomic_load(&retries),atomic_load(&radio_error),
         mounted && trace_ok,(int)atomic_load(&painted),atomic_load(&applied),(unsigned)saved,menu.open,board_free_heap(),
         battery.level==BATTERY_USB,battery.mv,(unsigned long)((uptime_ms()-sleep_control.last_packet)/1000),
-        avr?"avr":"sx");
+        avr?"avr":"sx",margin/2,margin%2*5);
     board_print(msg);
 }
 
@@ -338,6 +347,25 @@ static void console(const Page *last_page) {
                 if (!mounted || !journal_stream(avr)) board_print("SXERROR stream mode not saved\n");
             }
             board_print(avr?"SXSTREAM avr\n":"SXSTREAM sx\n");
+        }
+        else if (!strcmp(line,"trigger") || !strncmp(line,"trigger ",8)) {
+            if (line[7]) {
+                /* Decibels with at most one decimal, in half-dB steps: 6 or 4.5. */
+                char *end;
+                unsigned long whole=strtoul(line+8,&end,10), half=0;
+                if (*end=='.' && end[1]>='0' && end[1]<='9' && !end[2]) { half=end[1]>='5'; end+=2; }
+                unsigned long codes=whole*2+half;
+                if (end==line+8 || *end || codes<TRIGGER_MIN || codes>TRIGGER_MAX) {
+                    board_print("SXERROR trigger takes 2.5 to 20 dB\n");
+                    continue;
+                }
+                atomic_store(&trigger,(unsigned)codes);
+                if (!mounted || !journal_trigger((uint8_t)codes)) board_print("SXERROR trigger not saved\n");
+            }
+            char msg[32];
+            unsigned margin=atomic_load(&trigger);
+            snprintf(msg,sizeof(msg),"SXTRIGGER %u.%u\n",margin/2,margin%2*5);
+            board_print(msg);
         }
         else if (!strcmp(line,"paper")) board_paper_status();
         else if (!strcmp(line,"paper clean")) { cleaning++; redraw=true; }
@@ -512,7 +540,9 @@ void techo_start(void) {
     sleep_control.last_packet=uptime_ms();
     sleep_control.stay_awake=HEADLESS;
     boot=board_random(); history_set_boot(boot);
-    mounted=journal_begin(&saved,&avr); atomic_store(&requested,saved);
+    uint8_t margin=TRIGGER_DEFAULT;
+    mounted=journal_begin(&saved,&avr,&margin); atomic_store(&requested,saved);
+    if (margin>=TRIGGER_MIN && margin<=TRIGGER_MAX) atomic_store(&trigger,margin);
     backlog_init(&backlog);
     waiting=xSemaphoreCreateCounting(QUEUE_DEPTH,0);
     results=xQueueCreate(6,sizeof(Result));

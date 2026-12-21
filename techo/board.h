@@ -25,9 +25,10 @@ void board_print(const char *text);
 /* Only a HEADLESS build calls these two. */
 bool board_console_open(void);
 void board_leds(bool ready, bool packet);
-bool journal_begin(uint32_t *dial, bool *avr);
+bool journal_begin(uint32_t *dial, bool *avr, uint8_t *trigger);
 bool journal_dial(uint32_t hz);
 bool journal_stream(bool avr);
+bool journal_trigger(uint8_t codes);
 bool journal_save(const Result *r, uint32_t boot, unsigned tests);
 bool journal_clear(void);
 bool journal_dump(void);
