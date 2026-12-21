@@ -32,6 +32,8 @@ static atomic_bool ready, watching, painted;
 static Scope scope;
 static uint32_t boot, saved=DEFAULT_HZ;
 static bool mounted, trace_ok=true;
+/* Field task: stream accepted replies as AVR lines and mute other output. */
+static bool avr;
 static Menu menu;
 static const char *notice;
 static unsigned test_count, cleaning;
@@ -259,13 +261,14 @@ static void key(Key k) {
 }
 
 static void print_status(void) {
-    char msg[384];
-    snprintf(msg,sizeof(msg),"SXSTATUS %08"PRIx32" ready=%d selftest=%d bursts=%u polls=%u queue_full=%u filtered=%u deferred_drops=%u idle_polls=%u retries=%u error=%d log=%d oled=%d dial=%u saved=%u menu=%d heap=%d usb=%d adc_mv=%u quiet_s=%lu\n",
+    char msg[416];
+    snprintf(msg,sizeof(msg),"SXSTATUS %08"PRIx32" ready=%d selftest=%d bursts=%u polls=%u queue_full=%u filtered=%u deferred_drops=%u idle_polls=%u retries=%u error=%d log=%d oled=%d dial=%u saved=%u menu=%d heap=%d usb=%d adc_mv=%u quiet_s=%lu stream=%s\n",
         boot,(int)atomic_load(&ready),atomic_load(&decoder_ok),atomic_load(&bursts),
         atomic_load(&polls),atomic_load(&dropped),atomic_load(&filtered),atomic_load(&deferred),atomic_load(&idle_polls),
         atomic_load(&retries),atomic_load(&radio_error),
         mounted && trace_ok,(int)atomic_load(&painted),atomic_load(&applied),(unsigned)saved,menu.open,board_free_heap(),
-        battery.level==BATTERY_USB,battery.mv,(unsigned long)((uptime_ms()-sleep_control.last_packet)/1000));
+        battery.level==BATTERY_USB,battery.mv,(unsigned long)((uptime_ms()-sleep_control.last_packet)/1000),
+        avr?"avr":"sx");
     board_print(msg);
 }
 
@@ -295,6 +298,13 @@ static void console(const Page *last_page) {
             free(bench);
             bench=NULL;
         } else if (!strcmp(line,"dump")) { board_print(mounted && journal_dump() ? "SXEND\n" : "SXERROR reading journal\n"); }
+        else if (!strcmp(line,"stream") || !strcmp(line,"stream avr") || !strcmp(line,"stream sx")) {
+            if (line[6]) {
+                avr=!strcmp(line+7,"avr");
+                if (!mounted || !journal_stream(avr)) board_print("SXERROR stream mode not saved\n");
+            }
+            board_print(avr?"SXSTREAM avr\n":"SXSTREAM sx\n");
+        }
         else if (!strcmp(line,"paper")) board_paper_status();
         else if (!strcmp(line,"paper clean")) { cleaning++; redraw=true; }
         else if (!strcmp(line,"bootloader")) board_bootloader();
@@ -335,6 +345,8 @@ static void report_result(const Result *r) {
     static char line[1450];
     char head[48], ms[22];
     int64_t now=uptime_ms();
+    if (r->length && !r->evidence_index) flash_until=now+100;
+    if (avr) return;
     observation(line,sizeof(line),r,boot,now,test_count,atomic_load(&deferred));
     snprintf(head,sizeof(head),"%s %s ",r->evidence_index?"SXSUPPORT":"SXOBS",receiver_decimal(now,ms));
     board_print(head); board_print(line); board_print("\n");
@@ -344,12 +356,11 @@ static void report_result(const Result *r) {
         snprintf(line+used,sizeof(line)-used," %u\n",r->evidence_count);
         board_print(line);
     }
-    if (r->length && !r->evidence_index) flash_until=now+100;
 }
 
 /* Prints made before a terminal opens are lost. On opening, repeat the
  * radio state and status line. Afterwards print changes and a status line
- * every minute. */
+ * every minute. An AVR stream carries none of these, only the LEDs move. */
 static void report_state(int64_t now) {
     static bool was_ready, was_open;
     static unsigned seen_retries;
@@ -362,15 +373,15 @@ static void report_state(int64_t now) {
         if (tries) seen_retries=tries-1;
         last_status=now-60000;
     }
-    if (tries!=seen_retries && !is_ready) {
+    if (tries!=seen_retries && !is_ready && !avr) {
         snprintf(msg,sizeof(msg),"SXERROR radio %s\n",radio_error_name(atomic_load(&radio_error)));
         board_print(msg);
     }
-    if (is_ready && !was_ready) {
+    if (is_ready && !was_ready && !avr) {
         snprintf(msg,sizeof(msg),"SXREADY %08"PRIx32"\n",boot);
         board_print(msg);
     }
-    if (now-last_status>=60000) { print_status(); last_status=now; }
+    if (now-last_status>=60000) { if (!avr) print_status(); last_status=now; }
     was_open=open; was_ready=is_ready; seen_retries=tries;
     board_leds(is_ready,now<flash_until);
 }
@@ -392,6 +403,10 @@ static void field_task(void *arg) {
                 memcpy(c.word,r.word,r.length);
                 if ((r.word[0]>>3)==2) c.test_count=++test_count;
                 history_add(c); redraw=true;
+            }
+            if (avr) {
+                char line[32];
+                if (avr_line(line,sizeof(line),&r)) board_print(line);
             }
 #if HEADLESS
             report_result(&r);
@@ -463,7 +478,7 @@ void techo_start(void) {
     sleep_control.last_packet=uptime_ms();
     sleep_control.stay_awake=HEADLESS;
     boot=board_random(); history_set_boot(boot);
-    mounted=journal_begin(&saved); atomic_store(&requested,saved);
+    mounted=journal_begin(&saved,&avr); atomic_store(&requested,saved);
     captures=xQueueCreate(QUEUE_DEPTH,sizeof(Capture));
     results=xQueueCreate(6,sizeof(Result));
     pages=xQueueCreate(1,sizeof(Page));
