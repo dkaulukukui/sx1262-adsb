@@ -255,6 +255,8 @@ On opening the port it sends `stream avr`, which is saved on the board. Pass `--
 
 Use `--listen 0.0.0.0:30002` to accept trackers from other machines. [AVR bridge](host/avr_bridge.py) · [AVR formatter](main/observation.c)
 
+To find out why an aircraft you can hear does not decode, add `--record DIR`. The bridge then keeps the bench trace running through the same connection: it sends `trace arm`, waits 1.5 seconds for the 18 slots to fill, sends `trace dump`, and arms again. A dump is saved only when a capture peaks at least `--min-db` above the noise floor (default 18 dB, about where this board's decodes start). Each one is written twice: `trace-<time>.txt` with the raw `SXTRACE` lines, and `trace-<time>.tsv`, which `host/build/replay` reads directly. Once a minute (`--status-every`) it also appends the `status` line to `DIR/status.log`. AVR lines keep reaching the trackers throughout. Without `--record` the bridge sends nothing but `stream avr`.
+
 The replay tests feed saved RSSI samples through the same C decoder used on both boards. They check 24 expected DF17 packets in 98 outdoor and bench captures, four earlier bench test messages, 15 background captures with no expected message, and both airborne position reports illustrated above. The expected words are kept out of the decoder input. These tests check bit recovery on known recordings. Measuring range or missed transmissions requires a live RF comparison. [Replay tests and fixtures](host)
 
 ### Decoder speed on the T3-S3
