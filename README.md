@@ -88,6 +88,18 @@ arduino-cli core install adafruit:nrf52@1.3.0 --additional-urls "$INDEX"
 
 Copy `build-techo/techo-adsb.uf2` to `TECHOBOOT`. The script fetches the pinned LilyGO checkout for its Adafruit GFX drawing library. Set `LILYGO_T_ECHO` to use an existing checkout. The two boards compile the same radio program, demodulator, CRC checks, CPR and packet-card logic. The T-Echo keeps its calibration tables in flash, with RAM for 32 fresh captures and 12 deferred decoding attempts. [T-Echo board code](techo) · [Adafruit nRF52 core](https://github.com/adafruit/Adafruit_nRF52_Arduino/tree/1.3.0) · [T-Echo e-paper driver](techo/paper.cpp)
 
+### RAK4630 on a RAK19003 (experimental)
+
+This port runs the T-Echo application on a RAKwireless RAK4630 WisBlock core in a RAK19003 Mini base board. It is untested on the air. It builds with the same board package and does not need the LilyGO checkout. From WSL, set `ARDUINO_CLI` to a Windows `arduino-cli.exe` and the script passes it Windows paths.
+
+```sh
+./rak4630/build.sh
+```
+
+Double-press **RESET** to open the `RAK4631` drive and copy `build-rak4630/rak4630-adsb.uf2` onto it. Like the T-Echo image, it writes application flash at `0x26000` for S140 6.1.1.
+
+The radio pins follow Meshtastic's `rak4631` variant: SX1262 NSS, SCK, MOSI, MISO and BUSY on P1.10–P1.14, reset on P1.06, P1.05 powering the antenna switch that DIO2 steers, and a 1.8 V TCXO on DIO3. The base board has no display and no user button, so the build sets `HEADLESS`. USB then prints what the T3-S3 prints: `SXREADY` when the radio is armed, `SXERROR radio …` on each failed start, `SXOBS`/`SXSUPPORT` for every result, `SXDF11` for an all-call address, and an `SXSTATUS` line once a minute and whenever a terminal opens. The green LED is on while the radio listens, and the blue LED flashes for each accepted packet. All USB commands work, including `tune`, `dump` and `key …` for the settings menu. The receiver does not sleep after 30 quiet minutes, because only RESET can wake it. Choosing **Enter sleep** in the menu (`key double`, then `key hold`) still powers it down. [RAK4630 board code](rak4630/board.cpp)
+
 ### T3-S3
 
 Use **ESP-IDF v5.1.1** with the ESP32-S3 toolchain. Follow Espressif's setup guide for the prerequisites and run `./install.sh esp32s3` from the ESP-IDF directory on Linux or macOS. Then open a shell in the root of this receiver repository. The commands below assume you installed ESP-IDF in `~/esp/esp-idf`. The project selects the ESP32-S3 target. [ESP-IDF v5.1.1 setup guide](https://docs.espressif.com/projects/esp-idf/en/v5.1.1/esp32s3/get-started/index.html)
