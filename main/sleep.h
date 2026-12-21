@@ -9,6 +9,7 @@ typedef struct {
     atomic_int phase;
     int64_t last_packet;       /* Field task: newest accepted capture this boot. */
     bool manual;               /* Sleep was explicitly selected in settings. */
+    bool stay_awake;           /* No quiet timeout, for a board that only RESET can wake. */
     int64_t stopped_at;        /* Radio publishes this before RADIO_STOPPED. */
 } SleepControl;
 

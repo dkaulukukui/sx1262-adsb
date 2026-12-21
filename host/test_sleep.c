@@ -39,4 +39,9 @@ int main(void) {
     sleep_decoder_idle(&s,1051);
     CHECK(!sleep_due(&s,1051,false));
     CHECK(sleep_due(&s,1051,true));
+    /* A board without a wake button never times out, but sleeps on request. */
+    s=(SleepControl){.stay_awake=true,.last_packet=1000};
+    CHECK(!sleep_due(&s,1000+10*SLEEP_AFTER_MS,false) && s.phase==LISTENING);
+    s.manual=true;
+    CHECK(!sleep_due(&s,1000+10*SLEEP_AFTER_MS,false) && s.phase==STOP_RADIO);
 }

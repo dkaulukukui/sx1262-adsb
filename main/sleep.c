@@ -21,7 +21,7 @@ void sleep_decoder_idle(SleepControl *s, int64_t now) {
 }
 
 bool sleep_due(SleepControl *s, int64_t now, bool results_empty) {
-    bool due=s->manual || now-s->last_packet>=SLEEP_AFTER_MS;
+    bool due=s->manual || (!s->stay_awake && now-s->last_packet>=SLEEP_AFTER_MS);
     int phase=atomic_load(&s->phase);
     if (phase==LISTENING && due) atomic_store(&s->phase,STOP_RADIO);
     if (phase!=DECODER_DRAINED || !results_empty) return false;
