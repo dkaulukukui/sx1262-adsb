@@ -47,5 +47,9 @@ uint32_t modes_crc(const uint8_t *word, size_t length);
 char *receiver_decimal(int64_t value, char buffer[22]);
 void observation(char *line, size_t capacity, const Result *r, uint32_t boot,
                  int64_t now, unsigned test_count, unsigned deferred_drops);
+/* One accepted reply in dump1090's raw "AVR" form, "*<hex>;\n", without a
+ * timestamp. Returns the length, or 0 for anything a standard decoder should
+ * not see: power recordings, DF11 support traces and bench TEST words. */
+size_t avr_line(char *line, size_t capacity, const Result *r);
 
 #endif

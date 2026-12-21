@@ -55,3 +55,18 @@ void observation(char *line, size_t capacity, const Result *r, uint32_t boot,
         "\"rf_profile\":\"1 MHz / fast RSSI\",\"sampler\":\"onchip\",\"deferred_drops\":%u,\"raw\":\"%s\"%s}",
         boot,c->block,receiver_decimal(now,t),receiver_decimal(c->first_ms,first),receiver_decimal(c->last_ms,last),c->dial_hz,c->floor,c->threshold,r->anchor,r->score,deferred_drops,raw,extra);
 }
+
+size_t avr_line(char *line, size_t capacity, const Result *r) {
+    static const char digits[]="0123456789ABCDEF";
+    size_t n=r->length;
+    if ((n!=7 && n!=14) || r->evidence_index || capacity<2*n+4) return 0;
+    if (r->word[0]>>3==2 && !memcmp(r->word+1,"TEST",4)) return 0;
+    char *p=line;
+    *p++='*';
+    for (size_t i=0; i<n; i++) {
+        *p++=digits[r->word[i]>>4];
+        *p++=digits[r->word[i]&15];
+    }
+    *p++=';'; *p++='\n'; *p=0;
+    return (size_t)(p-line);
+}
