@@ -15,8 +15,9 @@ On opening the port it sends "stream avr", which the receiver saves in flash.
 Send "stream sx" in a serial terminal to restore the usual SX output.
 
 With --record DIR it also keeps the receiver's 18-capture bench trace running
-through the same connection: arm, dump, save the dump when a capture rises
---min-db above the noise floor, and arm again. It asks for "status" once a
+through the same connection: arm, dump, save the dump when a capture looks
+like a strong reply (--min-db above the floor and active for --min-us), and
+arm again. It asks for "status" once a
 minute into DIR/status.log. The AVR stream keeps flowing throughout.
 Requires pyserial: python -m pip install pyserial
 """
@@ -112,9 +113,10 @@ class Recorder:
     HOLD = 1.5        # Seconds between arming and dumping.
     TIMEOUT = 10.0    # Give up on a dump that never ends (board reset).
 
-    def __init__(self, folder, min_db, status_every):
+    def __init__(self, folder, min_db, min_us, status_every):
         self.folder = folder
         self.min_db = min_db
+        self.min_us = min_us
         self.status_every = status_every
         os.makedirs(folder, exist_ok=True)
         self.reset()
@@ -156,16 +158,30 @@ class Recorder:
             return False
         return True
 
+    @staticmethod
+    def sustained_us(floor, raw):
+        """Longest stretch, in microseconds, in which every 16-sample window
+        has at least half its samples 6 dB (12 codes) above the floor. A
+        112-bit reply spans about 130 us; noise bursts here stay under 75 us."""
+        above = [v < floor - 12 for v in raw]
+        best = run = 0
+        for i in range(len(raw) - 16):
+            run = run + 1 if sum(above[i:i + 16]) >= 8 else 0
+            best = max(best, run)
+        return (best + 16) * 0.75 if best else 0.0
+
     def finish(self):
         self.cycles += 1
-        peaks = []
+        peaks, strong = [], []
         for text in self.lines:
             fields = text.split()
             if len(fields) != 7 or len(fields[6]) != 512:
                 continue
             floor, raw = int(fields[4]), bytes.fromhex(fields[6])
-            peaks.append((floor - min(raw)) / 2)
-        strong = [p for p in peaks if p >= self.min_db]
+            peak = (floor - min(raw)) / 2
+            peaks.append(peak)
+            if peak >= self.min_db and self.sustained_us(floor, raw) >= self.min_us:
+                strong.append(peak)
         if not strong:
             return
         stamp = f"{datetime.datetime.now():%Y%m%d-%H%M%S}"
@@ -179,13 +195,14 @@ class Recorder:
                 block, first, last, floor, _, raw = text.split()[1:7]
                 f.write(f"{block}\t{first}\t{last}\t{floor}\t{raw}\n")
         self.saved += 1
-        log(f"saved {os.path.basename(base)}: {len(strong)} of {len(peaks)} captures "
-            f"at least {self.min_db:g} dB, strongest {max(strong):.1f} dB "
+        log(f"saved {os.path.basename(base)}: {len(strong)} of {len(peaks)} captures look like "
+            f"replies (>= {self.min_db:g} dB for >= {self.min_us:g} us), strongest {max(strong):.1f} dB "
             f"({self.saved} saved in {self.cycles} cycles)")
 
 
 def bridge(args, sinks):
-    recorder = Recorder(args.record, args.min_db, args.status_every) if args.record else None
+    recorder = (Recorder(args.record, args.min_db, args.min_us, args.status_every)
+                if args.record else None)
     while True:
         try:
             # pyserial raises DTR on opening. The firmware prints only while
@@ -237,9 +254,12 @@ def main():
                         help="do not print forwarded messages to stdout")
     parser.add_argument("--record", metavar="DIR",
                         help="keep the bench trace running and save strong captures here")
-    parser.add_argument("--min-db", type=float, default=18,
-                        help="save a trace when a capture peaks this far above the floor "
+    parser.add_argument("--min-db", type=float, default=15,
+                        help="a saved capture must peak this far above the floor "
                              "(default %(default)s)")
+    parser.add_argument("--min-us", type=float, default=90,
+                        help="and stay 6 dB above it this long; a 112-bit reply spans "
+                             "about 130 us, a 56-bit one about 70 (default %(default)s)")
     parser.add_argument("--status-every", type=float, default=60,
                         help="seconds between status lines in DIR/status.log; 0 turns them off "
                              "(default %(default)s)")
