@@ -22,6 +22,9 @@ bool board_sleep_picture(void);
 void board_paper_status(void);
 int board_getchar(void);
 void board_print(const char *text);
+/* Only a HEADLESS build calls these two. */
+bool board_console_open(void);
+void board_leds(bool ready, bool packet);
 bool journal_begin(uint32_t *dial);
 bool journal_dial(uint32_t hz);
 bool journal_save(const Result *r, uint32_t boot, unsigned tests);

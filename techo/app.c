@@ -12,6 +12,13 @@
 #include <stdio.h>
 #include <string.h>
 
+/* A headless build has no screen and no wake button. USB then carries the
+ * radio state and every result, as on the T3-S3, and the receiver stays
+ * awake until sleep is requested over USB. */
+#ifndef HEADLESS
+#define HEADLESS 0
+#endif
+
 /* Four unchecked captures preserve background samples. The remaining slots
  * can absorb a group of replies while the single core finishes a hard one. */
 enum { QUEUE_DEPTH=32, UNCHECKED=4 };
@@ -251,6 +258,17 @@ static void key(Key k) {
     menu.open=false; atomic_store(&watching,false);
 }
 
+static void print_status(void) {
+    char msg[384];
+    snprintf(msg,sizeof(msg),"SXSTATUS %08"PRIx32" ready=%d selftest=%d bursts=%u polls=%u queue_full=%u filtered=%u deferred_drops=%u idle_polls=%u retries=%u error=%d log=%d oled=%d dial=%u saved=%u menu=%d heap=%d usb=%d adc_mv=%u quiet_s=%lu\n",
+        boot,(int)atomic_load(&ready),atomic_load(&decoder_ok),atomic_load(&bursts),
+        atomic_load(&polls),atomic_load(&dropped),atomic_load(&filtered),atomic_load(&deferred),atomic_load(&idle_polls),
+        atomic_load(&retries),atomic_load(&radio_error),
+        mounted && trace_ok,(int)atomic_load(&painted),atomic_load(&applied),(unsigned)saved,menu.open,board_free_heap(),
+        battery.level==BATTERY_USB,battery.mv,(unsigned long)((uptime_ms()-sleep_control.last_packet)/1000));
+    board_print(msg);
+}
+
 static void console(const Page *last_page) {
     static char line[48];
     static unsigned used;
@@ -258,16 +276,8 @@ static void console(const Page *last_page) {
         if (ch!='\r' && ch!='\n') { if (used<sizeof(line)-1) line[used++]=(char)ch; continue; }
         if (!used) continue;
         line[used]=0; used=0;
-        if (!strcmp(line,"status")) {
-            char msg[384];
-            snprintf(msg,sizeof(msg),"SXSTATUS %08"PRIx32" ready=%d selftest=%d bursts=%u polls=%u queue_full=%u filtered=%u deferred_drops=%u idle_polls=%u retries=%u error=%d log=%d oled=%d dial=%u saved=%u menu=%d heap=%d usb=%d adc_mv=%u quiet_s=%lu\n",
-                boot,(int)atomic_load(&ready),atomic_load(&decoder_ok),atomic_load(&bursts),
-                atomic_load(&polls),atomic_load(&dropped),atomic_load(&filtered),atomic_load(&deferred),atomic_load(&idle_polls),
-                atomic_load(&retries),atomic_load(&radio_error),
-                mounted && trace_ok,(int)atomic_load(&painted),atomic_load(&applied),(unsigned)saved,menu.open,board_free_heap(),
-                battery.level==BATTERY_USB,battery.mv,(unsigned long)((uptime_ms()-sleep_control.last_packet)/1000));
-            board_print(msg);
-        } else if (!strcmp(line,"trace arm")) {
+        if (!strcmp(line,"status")) print_status();
+        else if (!strcmp(line,"trace arm")) {
             /* Reserve the few kilobytes only for a requested bench run.
              * The radio task is always higher priority on this single core. */
             if (!bench) bench=malloc(TRACE_SLOTS*sizeof(*bench));
@@ -305,6 +315,67 @@ static void console(const Page *last_page) {
     }
 }
 
+#if HEADLESS
+#include "radio_bus.h"
+
+static int64_t flash_until;
+
+static const char *radio_error_name(int err) {
+    static char code[12];
+    switch (err) {  /* The T3-S3 reports the same codes by their ESP-IDF names. */
+    case RADIO_BAD_STATE: return "ESP_ERR_INVALID_STATE";
+    case RADIO_TIMEOUT: return "ESP_ERR_TIMEOUT";
+    case RADIO_BAD_RESPONSE: return "ESP_ERR_INVALID_RESPONSE";
+    }
+    snprintf(code,sizeof(code),"0x%x",err);
+    return code;
+}
+
+static void report_result(const Result *r) {
+    static char line[1450];
+    char head[48], ms[22];
+    int64_t now=uptime_ms();
+    observation(line,sizeof(line),r,boot,now,test_count,atomic_load(&deferred));
+    snprintf(head,sizeof(head),"%s %s ",r->evidence_index?"SXSUPPORT":"SXOBS",receiver_decimal(now,ms));
+    board_print(head); board_print(line); board_print("\n");
+    if (r->length==7 && !r->evidence_index) {
+        int used=snprintf(line,sizeof(line),"SXDF11 %08"PRIx32" %s ",boot,receiver_decimal(r->capture.last_ms,ms));
+        for (int i=0;i<7;i++) used+=snprintf(line+used,sizeof(line)-used,"%02x",r->word[i]);
+        snprintf(line+used,sizeof(line)-used," %u\n",r->evidence_count);
+        board_print(line);
+    }
+    if (r->length && !r->evidence_index) flash_until=now+100;
+}
+
+/* Prints made before a terminal opens are lost. On opening, repeat the
+ * radio state and status line. Afterwards print changes and a status line
+ * every minute. */
+static void report_state(int64_t now) {
+    static bool was_ready, was_open;
+    static unsigned seen_retries;
+    static int64_t last_status;
+    bool open=board_console_open(), is_ready=atomic_load(&ready);
+    unsigned tries=atomic_load(&retries);
+    char msg[64];
+    if (open && !was_open) {
+        was_ready=false;
+        if (tries) seen_retries=tries-1;
+        last_status=now-60000;
+    }
+    if (tries!=seen_retries && !is_ready) {
+        snprintf(msg,sizeof(msg),"SXERROR radio %s\n",radio_error_name(atomic_load(&radio_error)));
+        board_print(msg);
+    }
+    if (is_ready && !was_ready) {
+        snprintf(msg,sizeof(msg),"SXREADY %08"PRIx32"\n",boot);
+        board_print(msg);
+    }
+    if (now-last_status>=60000) { print_status(); last_status=now; }
+    was_open=open; was_ready=is_ready; seen_retries=tries;
+    board_leds(is_ready,now<flash_until);
+}
+#endif
+
 static void field_task(void *arg) {
     (void)arg;
     static Page page, previous;
@@ -322,6 +393,9 @@ static void field_task(void *arg) {
                 if ((r.word[0]>>3)==2) c.test_count=++test_count;
                 history_add(c); redraw=true;
             }
+#if HEADLESS
+            report_result(&r);
+#endif
             if (mounted) trace_ok=journal_save(&r,boot,test_count);
         }
         int64_t now=uptime_ms();
@@ -343,6 +417,9 @@ static void field_task(void *arg) {
             cleaning++; redraw=true; allow_clean=false;
         }
         console(&previous);
+#if HEADLESS
+        report_state(now);
+#endif
         bool drained=atomic_load(&sleep_control.phase)==DECODER_DRAINED && !uxQueueMessagesWaiting(results);
         if (sleep_due(&sleep_control,now,drained)) {
             page.card=SLEEP_CARD;
@@ -384,6 +461,7 @@ void techo_start(void) {
     ignore_button=board_button();
     ignore_pad=board_touch();
     sleep_control.last_packet=uptime_ms();
+    sleep_control.stay_awake=HEADLESS;
     boot=board_random(); history_set_boot(boot);
     mounted=journal_begin(&saved); atomic_store(&requested,saved);
     captures=xQueueCreate(QUEUE_DEPTH,sizeof(Capture));
