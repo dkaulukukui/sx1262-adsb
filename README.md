@@ -98,7 +98,7 @@ This port runs the T-Echo application on a RAKwireless RAK4630 WisBlock core in 
 
 Double-press **RESET** to open the `RAK4631` drive and copy `build-rak4630/rak4630-adsb.uf2` onto it. Like the T-Echo image, it writes application flash at `0x26000` for S140 6.1.1.
 
-The radio pins follow Meshtastic's `rak4631` variant: SX1262 NSS, SCK, MOSI, MISO and BUSY on P1.10–P1.14, reset on P1.06, P1.05 powering the antenna switch that DIO2 steers, and a 1.8 V TCXO on DIO3. The base board has no display and no user button, so the build sets `HEADLESS`. USB then prints what the T3-S3 prints: `SXREADY` when the radio is armed, `SXERROR radio …` on each failed start, `SXOBS`/`SXSUPPORT` for every result, `SXDF11` for an all-call address, and an `SXSTATUS` line once a minute and whenever a terminal opens. The green LED is on while the radio listens, and the blue LED flashes for each accepted packet. All USB commands work, including `tune`, `dump` and `key …` for the settings menu. The receiver does not sleep after 30 quiet minutes, because only RESET can wake it. Choosing **Enter sleep** in the menu (`key double`, then `key hold`) still powers it down. [RAK4630 board code](rak4630/board.cpp)
+The radio pins follow Meshtastic's `rak4631` variant: SX1262 NSS, SCK, MOSI, MISO and BUSY on P1.10–P1.14, reset on P1.06, P1.05 powering the antenna switch that DIO2 steers, and a 1.8 V TCXO on DIO3. The base board has no display and no user button, so the build sets `HEADLESS`. USB then prints what the T3-S3 prints: `SXREADY` when the radio is armed, `SXERROR radio …` on each failed start, `SXOBS`/`SXSUPPORT` for every result, `SXDF11` for an all-call address, and an `SXSTATUS` line once a minute and whenever a terminal opens. The green LED is on while the radio listens, and the blue LED flashes for each accepted packet. All USB commands work, including `tune`, `dump` and `key …` for the settings menu. `stream avr` replaces this output with a live message stream for tracker software (see [Live AVR stream](#live-avr-stream-for-tracker-software-t-echo-and-rak4630)). The receiver does not sleep after 30 quiet minutes, because only RESET can wake it. Choosing **Enter sleep** in the menu (`key double`, then `key hold`) still powers it down. [RAK4630 board code](rak4630/board.cpp)
 
 ### T3-S3
 
@@ -232,6 +232,28 @@ host/build/receiverctl "$PORT" dump > field.jsonl
 The dump is one JSON object per line. Each capture includes the 256 raw RSSI readings, the noise floor and the actual receiver setting, `dial_hz`. The older `signal_hz` field always identifies the nominal 1090 MHz aircraft channel. For an off-band bench recording, use the generator setting for the carrier frequency. Accepted packets also include the decoded bytes. In a serial monitor, `screen` returns the T3-S3 OLED image as eight pages of 128 bytes in hexadecimal. On the T-Echo it returns the eight lines selected for the e-paper display. Type `paper` for the last update time and counts of factory cleans (`full`), text repaints (`repaint`), graph updates (`fast`), skipped updates and errors. Type `paper clean` to request a full refresh over USB.
 
 For a short T-Echo bench run, send `trace arm` in a serial terminal before the transmissions. The radio task keeps up to 18 consecutive captures in RAM, including those rejected by the decoder queue. After the transmissions, send `trace dump`. Each `SXTRACE` line gives the capture number, the last armed and first completed poll times in milliseconds, the floor in half-decibel codes, the queue decision (`queued`, `filtered` or `full`), and 256 RSSI bytes in hexadecimal. `SXEND` ends the dump and releases the buffer. The ordinary packet journal continues to work during the test.
+
+### Live AVR stream for tracker software (T-Echo and RAK4630)
+
+Send `stream avr` in a serial terminal and the receiver prints each accepted DF17 or DF11 reply as it is decoded. It uses the raw "AVR" form that dump1090 serves on port 30002, one line per message: `*8DAAF0C3582D123A77C7BDD80A42;`. The other unsolicited lines stop, so the port carries only messages and replies to typed commands. `stream sx` restores the usual output, and `stream` alone reports the mode. The setting is saved in flash with the frequency, so a board left in AVR mode starts streaming at the next power-up. `status` shows it as `stream=avr` or `stream=sx`. Bench TEST words and DF11 support traces are not streamed.
+
+The lines carry no timestamp. The radio is polled about once per millisecond, so the firmware knows when a reply arrived only to that precision. Multilateration (MLAT) needs timing better than a microsecond. Tracker software stamps each message when it arrives over USB. When the decoder retries a hard burst after its queue drains, that message can arrive a few seconds late.
+
+dump1090, readsb and Virtual Radar Server read this format from TCP, not from a serial port. The bridge forwards it. It needs Python 3 and pyserial (`python -m pip install pyserial`):
+
+```sh
+python host/avr_bridge.py COM6            # or /dev/ttyACM0; serves 127.0.0.1:30002
+```
+
+On opening the port it sends `stream avr`, which is saved on the board. Pass `--keep-mode` to leave the mode alone. Messages are also echoed to the terminal (`--quiet` stops that), and `--echo` shows the receiver's other lines. Connect a tracker to the bridge:
+
+| Software | Setting |
+| --- | --- |
+| Virtual Radar Server | Receiver of type "AVR or Beast raw feed", network address 127.0.0.1, port 30002 |
+| readsb (and tar1090) | `readsb --net-only --net-connector 127.0.0.1,30002,raw_in` |
+| dump1090 | Start it with a raw input port such as `--net-ri-port 30001`, then run the bridge with `--push 127.0.0.1:30001` |
+
+Use `--listen 0.0.0.0:30002` to accept trackers from other machines. [AVR bridge](host/avr_bridge.py) · [AVR formatter](main/observation.c)
 
 The replay tests feed saved RSSI samples through the same C decoder used on both boards. They check 24 expected DF17 packets in 98 outdoor and bench captures, four earlier bench test messages, 15 background captures with no expected message, and both airborne position reports illustrated above. The expected words are kept out of the decoder input. These tests check bit recovery on known recordings. Measuring range or missed transmissions requires a live RF comparison. [Replay tests and fixtures](host)
 
