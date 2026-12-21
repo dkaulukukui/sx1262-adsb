@@ -14,7 +14,8 @@ native() { case $cli in *.exe) wslpath -m "$1" ;; *) printf '%s\n' "$1" ;; esac;
 
 rm -rf "$sketch"
 mkdir -p "$sketch" "$out/arduino-user"
-cp "$root/techo/app.c" "$root/techo/journal.cpp" "$root/techo/board.h" "$sketch/"
+cp "$root/techo/app.c" "$root/techo/backlog.c" "$root/techo/backlog.h" "$root/techo/journal.cpp" \
+   "$root/techo/board.h" "$sketch/"
 cp "$root"/rak4630/*.cpp "$root"/rak4630/*.ino "$sketch/"
 for name in radio.c radio.h radio_bus.h sampler.c decoder.c receiver.h selftest.h observation.c history.c history.h tuning.c tuning.h cpr.c cpr.h sleep.c sleep.h; do
     cp "$root/main/$name" "$sketch/"

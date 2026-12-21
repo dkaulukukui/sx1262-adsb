@@ -6,6 +6,8 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
+#include "semphr.h"
+#include "backlog.h"
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -20,13 +22,20 @@
 #endif
 
 /* Four unchecked captures preserve background samples. The remaining slots
- * can absorb a group of replies while the single core finishes a hard one. */
-enum { QUEUE_DEPTH=32, UNCHECKED=4 };
+ * can absorb a group of replies while the single core finishes a hard one.
+ * Once full, a capture shaped like a reply displaces a less promising one. */
+enum { QUEUE_DEPTH=BACKLOG_DEPTH, UNCHECKED=4 };
 /* Advances only when both the fresh queue and the deferred passes are idle. */
 static atomic_uint idle_polls;
-static QueueHandle_t captures, results, pages;
+static QueueHandle_t results, pages;
+/* The radio task adds to the backlog and the decoder task takes from it.
+ * The radio task has the higher priority on this single core, so the decoder
+ * never runs while it chooses a capture to evict. A pop still happens inside
+ * a critical section, and the semaphore counts waiting captures. */
+static Backlog backlog;
+static SemaphoreHandle_t waiting;
 static atomic_uint requested=DEFAULT_HZ, applied, failed, bursts, polls, retries, dropped;
-static atomic_uint filtered, deferred;
+static atomic_uint filtered, deferred, evicted;
 static atomic_int radio_error, decoder_ok;
 static atomic_bool ready, watching, painted;
 static Scope scope;
@@ -100,6 +109,29 @@ static int arm(Capture *c) {
     return err;
 }
 
+static bool queue_capture(const Capture *c, uint8_t shape) {
+    taskENTER_CRITICAL();
+    bool added=backlog_push(&backlog,c,shape);
+    taskEXIT_CRITICAL();
+    if (added) { xSemaphoreGive(waiting); return true; }
+    if (shape==SHAPE_UNKNOWN) return false;
+    int victim=backlog_victim(&backlog,(ReplyShape)shape,decoder_candidate);
+    if (victim<0) return false;
+    taskENTER_CRITICAL();
+    backlog_replace(&backlog,victim,c,shape);
+    taskEXIT_CRITICAL();
+    atomic_fetch_add(&evicted,1);
+    return true;
+}
+
+static bool next_capture(Capture *c, TickType_t wait) {
+    if (!xSemaphoreTake(waiting,wait)) return false;
+    taskENTER_CRITICAL();
+    bool ok=backlog_pop(&backlog,c);
+    taskEXIT_CRITICAL();
+    return ok;
+}
+
 static int receive(void) {
     Capture c={.dial_hz=DEFAULT_HZ};
     int err=radio_start(false);
@@ -132,13 +164,15 @@ static int receive(void) {
         if (state==SCAN_COMPLETE && !recalibrate && !stopping && (err=radio_arm(c.threshold))) return err;
         last=uptime_ms();
         if (state==SCAN_COMPLETE) {
-            unsigned waiting=uxQueueMessagesWaiting(captures);
-            ReplyShape needed=waiting<QUEUE_DEPTH/2 ? SHORT_REPLY : LONG_REPLY;
+            unsigned queued=backlog.count;
+            ReplyShape needed=queued<QUEUE_DEPTH/2 ? SHORT_REPLY : LONG_REPLY;
+            bool checked=queued>=UNCHECKED && atomic_load(&decoder_ok)>0;
+            uint8_t shape=checked ? (uint8_t)decoder_candidate(&c) : SHAPE_UNKNOWN;
             Admission admission=QUEUED;
-            if (waiting>=UNCHECKED && atomic_load(&decoder_ok)>0 && decoder_candidate(&c)<needed) {
+            if (checked && shape<needed) {
                 admission=FILTERED;
                 atomic_fetch_add(&filtered,1);
-            } else if (!xQueueSend(captures,&c,0)) {
+            } else if (!queue_capture(&c,shape)) {
                 admission=FULL;
                 atomic_fetch_add(&dropped,1);
             }
@@ -192,11 +226,11 @@ static void decoder_task(void *arg) {
         if (!ok) {
             if (stopped) sleep_decoder_idle(&sleep_control,now);
             vTaskDelay(pdMS_TO_TICKS(100));
-        } else if (xQueueReceive(captures,&c,0)) decoder_capture(&c);
+        } else if (next_capture(&c,0)) decoder_capture(&c);
         else if (!decoder_idle(now)) {
             if (stopped) sleep_decoder_idle(&sleep_control,now);
             atomic_fetch_add(&idle_polls,1);
-            if (xQueueReceive(captures,&c,pdMS_TO_TICKS(10))) decoder_capture(&c);
+            if (next_capture(&c,pdMS_TO_TICKS(10))) decoder_capture(&c);
         }
         atomic_store(&deferred,decoder_evictions());
     }
@@ -261,10 +295,10 @@ static void key(Key k) {
 }
 
 static void print_status(void) {
-    char msg[416];
-    snprintf(msg,sizeof(msg),"SXSTATUS %08"PRIx32" ready=%d selftest=%d bursts=%u polls=%u queue_full=%u filtered=%u deferred_drops=%u idle_polls=%u retries=%u error=%d log=%d oled=%d dial=%u saved=%u menu=%d heap=%d usb=%d adc_mv=%u quiet_s=%lu stream=%s\n",
+    char msg[448];
+    snprintf(msg,sizeof(msg),"SXSTATUS %08"PRIx32" ready=%d selftest=%d bursts=%u polls=%u queue_full=%u evicted=%u filtered=%u deferred_drops=%u idle_polls=%u retries=%u error=%d log=%d oled=%d dial=%u saved=%u menu=%d heap=%d usb=%d adc_mv=%u quiet_s=%lu stream=%s\n",
         boot,(int)atomic_load(&ready),atomic_load(&decoder_ok),atomic_load(&bursts),
-        atomic_load(&polls),atomic_load(&dropped),atomic_load(&filtered),atomic_load(&deferred),atomic_load(&idle_polls),
+        atomic_load(&polls),atomic_load(&dropped),atomic_load(&evicted),atomic_load(&filtered),atomic_load(&deferred),atomic_load(&idle_polls),
         atomic_load(&retries),atomic_load(&radio_error),
         mounted && trace_ok,(int)atomic_load(&painted),atomic_load(&applied),(unsigned)saved,menu.open,board_free_heap(),
         battery.level==BATTERY_USB,battery.mv,(unsigned long)((uptime_ms()-sleep_control.last_packet)/1000),
@@ -479,10 +513,11 @@ void techo_start(void) {
     sleep_control.stay_awake=HEADLESS;
     boot=board_random(); history_set_boot(boot);
     mounted=journal_begin(&saved,&avr); atomic_store(&requested,saved);
-    captures=xQueueCreate(QUEUE_DEPTH,sizeof(Capture));
+    backlog_init(&backlog);
+    waiting=xSemaphoreCreateCounting(QUEUE_DEPTH,0);
     results=xQueueCreate(6,sizeof(Result));
     pages=xQueueCreate(1,sizeof(Page));
-    if (!captures || !results || !pages ||
+    if (!waiting || !results || !pages ||
         xTaskCreate(display_task,"paper",1100,NULL,1,NULL)!=pdPASS ||
         xTaskCreate(field_task,"field",2000,NULL,2,NULL)!=pdPASS ||
         xTaskCreate(decoder_task,"decode",4500,NULL,1,NULL)!=pdPASS ||
