@@ -167,11 +167,14 @@ static void position(Result *r, candidate_t p) {
 #define MAX_PENDING 96
 #endif
 /* A single-core board cannot afford every search on every capture while
- * new ones wait. With LEAN_FIRST_PASS the first pass tries only the two
- * 1090 MHz models on the strongest preamble. These found every first-pass
- * decode in the recordings. A capture strong enough to defer keeps the rest
- * of the old first pass as its first deferred stage. That stage runs once the
- * capture queue is empty. */
+ * new ones wait: on the 64 MHz nRF52840 one long capture's first pass took
+ * about half a second. With LEAN_FIRST_PASS, a capture strong enough to be
+ * deferred first gets only the whole-reply timing fit. In the RAK4630's live
+ * recordings that fit found all 17 decodable captures, against 3 for the
+ * 1090 MHz models. Per second of decoder time it gave about five times as
+ * many packets. The usual first-pass searches become the capture's first
+ * deferred stage, which runs once the capture queue is empty. A weaker
+ * capture still gets the usual first pass at once. */
 #ifdef LEAN_FIRST_PASS
 enum { LEAN = 1 };
 #else
@@ -484,10 +487,11 @@ enum Outcome { MISSED, DECODED, INDEPENDENT, FAMILY };
 /* The first-pass searches after the two 1090 MHz models on the strongest
  * preamble, in their original order. */
 static enum Outcome rest_of_first_pass(Result *r, const candidate_t *positions, int n,
-                                       candidate_t best, bool hint) {
+                                       candidate_t best, bool hint, bool with_1090) {
     const Capture *c = &r->capture;
     if (n) {
         position(r,best);
+        if (with_1090 && (try_model(r,BAND1090) || try_model(r,FAST1090))) return INDEPENDENT;
         if (try_model(r,RF) || try_model(r,REG)) return INDEPENDENT;
     }
     for (int i = 0; i < n; i++) {
@@ -551,11 +555,12 @@ bool decoder_idle(int64_t now_ms) {
         candidate_t positions[12];
         int n = sx_preambles_model(r->capture.raw,SAMPLES,shape_data,ASSET_SIZE(shape),positions,12,4,3500);
         enum Outcome outcome = rest_of_first_pass(r,positions,n,strongest(positions,n),
-                                                  address_hint_for(&r->capture));
+                                                  address_hint_for(&r->capture),true);
         if (outcome == INDEPENDENT) remember(r);
         ok = outcome == INDEPENDENT || outcome == DECODED;
-        /* A family result was published when its address was confirmed. */
-        p->stage = outcome == FAMILY ? FIT_DONE : p->next;
+        /* A family result was published when its address was confirmed.
+         * The whole-reply fit already ran in the first pass. */
+        p->stage = outcome == FAMILY ? FIT_DONE : p->next == FIT_WHOLE ? FIT_1090 : p->next;
         break;
     }
     case FIT_WHOLE:
@@ -639,19 +644,24 @@ void decoder_capture(const Capture *c) {
      * first. A good match here saves several full-frame trellis searches. */
     if (n) {
         position(&r,best);
+        if (LEAN && deferred_rise(&r) >= 6*128) {
+            int rank = fit_whole_reply(c->raw,r.anchor,r.word);
+            if (accept(&r,rank,"whole-reply timing",17)) remember(&r);
+            else {
+                position(&r,best);
+                r.length = 0;
+                defer(&r,true);
+            }
+            publish(&r);
+            return;
+        }
         if (try_model(&r,BAND1090) || try_model(&r,FAST1090)) {
             remember(&r);
             publish(&r);
             return;
         }
-        if (LEAN && deferred_rise(&r) >= 6*128) {
-            r.length = 0;
-            defer(&r,true);
-            publish(&r);
-            return;
-        }
     }
-    enum Outcome outcome = rest_of_first_pass(&r,positions,n,best,address_hint_for(c));
+    enum Outcome outcome = rest_of_first_pass(&r,positions,n,best,address_hint_for(c),false);
     if (outcome == FAMILY) return;
     if (outcome == INDEPENDENT) remember(&r);
     if (outcome == MISSED && n) defer(&r,false);
