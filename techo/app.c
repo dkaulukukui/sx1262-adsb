@@ -40,6 +40,10 @@ static Backlog backlog;
 static SemaphoreHandle_t waiting;
 static atomic_uint requested=DEFAULT_HZ, applied, failed, bursts, polls, retries, dropped;
 static atomic_uint filtered, deferred, evicted, trigger=TRIGGER_DEFAULT;
+/* Decoder task: captures taken from the backlog and the milliseconds their
+ * first pass took. A pass shorter than a tick still counts when it spans one,
+ * so the average holds over many captures. */
+static atomic_uint decoded_captures, first_pass_ms;
 static unsigned armed_trigger;   /* Radio task: the margin of the current threshold. */
 static atomic_int radio_error, decoder_ok;
 static atomic_bool ready, watching, painted;
@@ -139,6 +143,13 @@ static bool next_capture(Capture *c, TickType_t wait) {
     return ok;
 }
 
+static void timed_capture(const Capture *c) {
+    int64_t start=uptime_ms();
+    decoder_capture(c);
+    atomic_fetch_add(&first_pass_ms,(unsigned)(uptime_ms()-start));
+    atomic_fetch_add(&decoded_captures,1);
+}
+
 static int receive(void) {
     Capture c={.dial_hz=DEFAULT_HZ};
     int err=radio_start(false);
@@ -234,11 +245,11 @@ static void decoder_task(void *arg) {
         if (!ok) {
             if (stopped) sleep_decoder_idle(&sleep_control,now);
             vTaskDelay(pdMS_TO_TICKS(100));
-        } else if (next_capture(&c,0)) decoder_capture(&c);
+        } else if (next_capture(&c,0)) timed_capture(&c);
         else if (!decoder_idle(now)) {
             if (stopped) sleep_decoder_idle(&sleep_control,now);
             atomic_fetch_add(&idle_polls,1);
-            if (next_capture(&c,pdMS_TO_TICKS(10))) decoder_capture(&c);
+            if (next_capture(&c,pdMS_TO_TICKS(10))) timed_capture(&c);
         }
         atomic_store(&deferred,decoder_evictions());
     }
@@ -303,15 +314,17 @@ static void key(Key k) {
 }
 
 static void print_status(void) {
-    char msg[464];
+    char msg[512];
     unsigned margin=atomic_load(&trigger);
-    snprintf(msg,sizeof(msg),"SXSTATUS %08"PRIx32" ready=%d selftest=%d bursts=%u polls=%u queue_full=%u evicted=%u filtered=%u deferred_drops=%u idle_polls=%u retries=%u error=%d log=%d oled=%d dial=%u saved=%u menu=%d heap=%d usb=%d adc_mv=%u quiet_s=%lu stream=%s trigger_db=%u.%u\n",
+    unsigned passes=atomic_load(&decoded_captures), spent=atomic_load(&first_pass_ms);
+    unsigned tenths=passes ? (unsigned)((10ull*spent+passes/2)/passes) : 0;
+    snprintf(msg,sizeof(msg),"SXSTATUS %08"PRIx32" ready=%d selftest=%d bursts=%u polls=%u queue_full=%u evicted=%u filtered=%u deferred_drops=%u idle_polls=%u retries=%u error=%d log=%d oled=%d dial=%u saved=%u menu=%d heap=%d usb=%d adc_mv=%u quiet_s=%lu stream=%s trigger_db=%u.%u capture_ms=%u.%u first_pass_s=%u\n",
         boot,(int)atomic_load(&ready),atomic_load(&decoder_ok),atomic_load(&bursts),
         atomic_load(&polls),atomic_load(&dropped),atomic_load(&evicted),atomic_load(&filtered),atomic_load(&deferred),atomic_load(&idle_polls),
         atomic_load(&retries),atomic_load(&radio_error),
         mounted && trace_ok,(int)atomic_load(&painted),atomic_load(&applied),(unsigned)saved,menu.open,board_free_heap(),
         battery.level==BATTERY_USB,battery.mv,(unsigned long)((uptime_ms()-sleep_control.last_packet)/1000),
-        avr?"avr":"sx",margin/2,margin%2*5);
+        avr?"avr":"sx",margin/2,margin%2*5,tenths/10,tenths%10,spent/1000);
     board_print(msg);
 }
 
