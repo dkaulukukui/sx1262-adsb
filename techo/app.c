@@ -24,7 +24,9 @@
 
 /* Four unchecked captures preserve background samples. The remaining slots
  * can absorb a group of replies while the single core finishes a hard one.
- * Once full, a capture shaped like a reply displaces a less promising one. */
+ * Waiting captures rank by reply shape, then strength: the decoder takes the
+ * best one next, and once the queue is full a better capture displaces the
+ * worst. */
 enum { QUEUE_DEPTH=BACKLOG_DEPTH, UNCHECKED=4 };
 /* The radio triggers when a 60 us average rises this many half-dB codes
  * above the calibrated floor. Every reply decoded on the RAK4630 cleared
@@ -156,15 +158,16 @@ static int arm(Capture *c) {
 }
 
 static bool queue_capture(const Capture *c, uint8_t shape) {
+    uint8_t strength=backlog_strength(c);
     taskENTER_CRITICAL();
-    bool added=backlog_push(&backlog,c,shape);
+    bool added=backlog_push(&backlog,c,shape,strength);
     taskEXIT_CRITICAL();
     if (added) { xSemaphoreGive(waiting); return true; }
     if (shape==SHAPE_UNKNOWN) return false;
-    int victim=backlog_victim(&backlog,(ReplyShape)shape,decoder_candidate);
+    int victim=backlog_victim(&backlog,(ReplyShape)shape,strength,decoder_candidate);
     if (victim<0) return false;
     taskENTER_CRITICAL();
-    backlog_replace(&backlog,victim,c,shape);
+    backlog_replace(&backlog,victim,c,shape,strength);
     taskEXIT_CRITICAL();
     atomic_fetch_add(&evicted,1);
     return true;
