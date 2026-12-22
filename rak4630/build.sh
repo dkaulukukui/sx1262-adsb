@@ -28,6 +28,6 @@ case $cli in *.exe)
 esac
 export ARDUINO_DIRECTORIES_USER="$out/arduino-user"
 "$cli" compile --fqbn adafruit:nrf52:pca10056 --build-path "$(native "$out/obj")" \
-    --build-property "compiler.c.extra_flags=-DMAX_PENDING=12 -DHEADLESS=1 -I\"$(native "$sketch")\"" \
+    --build-property "compiler.c.extra_flags=-DMAX_PENDING=12 -DLEAN_FIRST_PASS -DHEADLESS=1 -I\"$(native "$sketch")\"" \
     "$(native "$sketch")"
 python3 "$root/techo/uf2.py" "$out/obj/rak4630.ino.hex" "$out/rak4630-adsb.uf2"

@@ -166,10 +166,21 @@ static void position(Result *r, candidate_t p) {
 #ifndef MAX_PENDING
 #define MAX_PENDING 96
 #endif
-enum FitStage { FIT_WHOLE, FIT_1090, FIT_MEASURED, FIT_HEADER, FIT_RESIDUAL, FIT_REPEAT, FIT_DONE };
+/* A single-core board cannot afford every search on every capture while
+ * new ones wait. With LEAN_FIRST_PASS the first pass tries only the two
+ * 1090 MHz models on the strongest preamble. These found every first-pass
+ * decode in the recordings. A capture strong enough to defer keeps the rest
+ * of the old first pass as its first deferred stage. That stage runs once the
+ * capture queue is empty. */
+#ifdef LEAN_FIRST_PASS
+enum { LEAN = 1 };
+#else
+enum { LEAN = 0 };
+#endif
+enum FitStage { FIT_FIRST, FIT_WHOLE, FIT_1090, FIT_MEASURED, FIT_HEADER, FIT_RESIDUAL, FIT_REPEAT, FIT_DONE };
 typedef struct {
     Result r;
-    enum FitStage stage;
+    enum FitStage stage, next;
     bool strong;
 } Pending;
 static Pending *pending;
@@ -438,9 +449,11 @@ static bool try_family(Result *r, candidate_t *positions, int n, bool hint) {
     return false;
 }
 
-static void defer(Result *r) {
+/* How far the body of a reply at the anchor rises above the quieter side,
+ * in 1/128 code. Below 6*128, or without room around it, it is not deferred. */
+static int deferred_rise(const Result *r) {
     int at = r->anchor;
-    if (at < 12 || at+173 > SAMPLES) return;
+    if (at < 12 || at+173 > SAMPLES) return -1;
     const uint8_t *raw = r->capture.raw;
     int before = 0, after = 0, body = 0;
     for (int i = 0; i < 8; i++) {
@@ -448,7 +461,11 @@ static void defer(Result *r) {
         after += raw[at+165+i];
     }
     for (int i = 16; i < 144; i++) body += raw[at+i];
-    int rise = 16*(before<after ? before : after)-body;
+    return 16*(before<after ? before : after)-body;
+}
+
+static void defer(Result *r, bool first) {
+    int rise = deferred_rise(r);
     if (rise < 6*128) return;
     if (count == MAX_PENDING) {
         head = (head+1)%MAX_PENDING;
@@ -458,7 +475,59 @@ static void defer(Result *r) {
     Pending *p = &pending[(head+count++)%MAX_PENDING];
     p->r = *r;
     p->strong = rise >= 14*128;
-    p->stage = p->strong ? FIT_WHOLE : rise >= 12*128 ? FIT_HEADER : FIT_REPEAT;
+    p->next = p->strong ? FIT_WHOLE : rise >= 12*128 ? FIT_HEADER : FIT_REPEAT;
+    p->stage = first ? FIT_FIRST : p->next;
+}
+
+enum Outcome { MISSED, DECODED, INDEPENDENT, FAMILY };
+
+/* The first-pass searches after the two 1090 MHz models on the strongest
+ * preamble, in their original order. */
+static enum Outcome rest_of_first_pass(Result *r, const candidate_t *positions, int n,
+                                       candidate_t best, bool hint) {
+    const Capture *c = &r->capture;
+    if (n) {
+        position(r,best);
+        if (try_model(r,RF) || try_model(r,REG)) return INDEPENDENT;
+    }
+    for (int i = 0; i < n; i++) {
+        if (positions[i].sample == best.sample) continue;
+        position(r,positions[i]);
+        if (try_model(r,RF) || try_model(r,REG) || try_model(r,BAND1090))
+            return INDEPENDENT;
+    }
+    if (hint) {
+        Response m = models[REG];
+        for (int i = 0; i < n; i++) {
+            position(r,positions[i]);
+            int rank = sx_decode_tracked(c->raw,SAMPLES,r->anchor,m.table,m.size,work,
+                                         sizeof(*work),r->word,address_hint,7);
+            if (accept(r,rank,"DF11-assisted",17)) return DECODED;
+        }
+    }
+    if (n && try_family(r,(candidate_t *)positions,n,hint)) return FAMILY;
+    candidate_t fixture[3];
+    int nf = sx_preambles_model(c->raw,SAMPLES,test_shape,sizeof(test_shape),fixture,3,4,3500);
+    Response m = models[BAND1090];
+    for (int i = 0; i < nf; i++) {
+        position(r,fixture[i]);
+        int rank = sx_decode_test(c->raw,SAMPLES,r->anchor,m.table,m.size,work,sizeof(*work),r->word);
+        if (accept(r,rank,"TEST",2)) return DECODED;
+    }
+    position(r,best);
+    r->length = 0;
+    return MISSED;
+}
+
+static bool address_hint_for(const Capture *c) {
+    return c->last_ms >= hint_ms && c->last_ms-hint_ms <= 60000;
+}
+
+static candidate_t strongest(const candidate_t *positions, int n) {
+    candidate_t best = {0};
+    for (int i = 0; i < n; i++)
+        if (positions[i].score > best.score) best = positions[i];
+    return best;
 }
 
 unsigned decoder_evictions(void) {
@@ -478,6 +547,17 @@ bool decoder_idle(int64_t now_ms) {
     enum FitStage stage = p->stage;
     if (stage != FIT_DONE) p->stage++;
     switch (stage) {
+    case FIT_FIRST: {
+        candidate_t positions[12];
+        int n = sx_preambles_model(r->capture.raw,SAMPLES,shape_data,ASSET_SIZE(shape),positions,12,4,3500);
+        enum Outcome outcome = rest_of_first_pass(r,positions,n,strongest(positions,n),
+                                                  address_hint_for(&r->capture));
+        if (outcome == INDEPENDENT) remember(r);
+        ok = outcome == INDEPENDENT || outcome == DECODED;
+        /* A family result was published when its address was confirmed. */
+        p->stage = outcome == FAMILY ? FIT_DONE : p->next;
+        break;
+    }
     case FIT_WHOLE:
         /* Retry a strong burst while it is still near the head of the queue.
          * We get here only between fresh captures. The adaptive and history
@@ -551,49 +631,30 @@ void decoder_capture(const Capture *c) {
         previous_hz=c->dial_hz;
     }
     Result r = {.capture=*c};
-    candidate_t positions[12], best = {0}, fixture[3];
+    candidate_t positions[12];
     int n = sx_preambles_model(c->raw,SAMPLES,shape_data,ASSET_SIZE(shape),positions,12,4,3500);
-    bool hint = c->last_ms >= hint_ms && c->last_ms-hint_ms <= 60000;
+    candidate_t best = strongest(positions,n);
     collect_short(c);
     /* On the strongest preamble, try the responses measured at 1090 MHz
      * first. A good match here saves several full-frame trellis searches. */
-    for (int i = 0; i < n; i++)
-        if (positions[i].score > best.score) best = positions[i];
     if (n) {
         position(&r,best);
-        if (try_model(&r,BAND1090) || try_model(&r,FAST1090) ||
-            try_model(&r,RF) || try_model(&r,REG)) goto independent;
-    }
-    for (int i = 0; i < n; i++) {
-        if (positions[i].sample == best.sample) continue;
-        position(&r,positions[i]);
-        if (try_model(&r,RF) || try_model(&r,REG) || try_model(&r,BAND1090))
-            goto independent;
-    }
-    if (hint) {
-        Response m = models[REG];
-        for (int i = 0; i < n; i++) {
-            position(&r,positions[i]);
-            int rank = sx_decode_tracked(c->raw,SAMPLES,r.anchor,m.table,m.size,work,
-                                         sizeof(*work),r.word,address_hint,7);
-            if (accept(&r,rank,"DF11-assisted",17)) goto done;
+        if (try_model(&r,BAND1090) || try_model(&r,FAST1090)) {
+            remember(&r);
+            publish(&r);
+            return;
+        }
+        if (LEAN && deferred_rise(&r) >= 6*128) {
+            r.length = 0;
+            defer(&r,true);
+            publish(&r);
+            return;
         }
     }
-    if (n && try_family(&r,positions,n,hint)) return;
-    int nf = sx_preambles_model(c->raw,SAMPLES,test_shape,sizeof(test_shape),fixture,3,4,3500);
-    Response m = models[BAND1090];
-    for (int i = 0; i < nf; i++) {
-        position(&r,fixture[i]);
-        int rank = sx_decode_test(c->raw,SAMPLES,r.anchor,m.table,m.size,work,sizeof(*work),r.word);
-        if (accept(&r,rank,"TEST",2)) goto done;
-    }
-    position(&r,best);
-    r.length = 0;
-    if (n) defer(&r);
-    goto done;
-independent:
-    remember(&r);
-done:
+    enum Outcome outcome = rest_of_first_pass(&r,positions,n,best,address_hint_for(c));
+    if (outcome == FAMILY) return;
+    if (outcome == INDEPENDENT) remember(&r);
+    if (outcome == MISSED && n) defer(&r,false);
     publish(&r);
 }
 
