@@ -7,6 +7,7 @@
 #include "task.h"
 #include "queue.h"
 #include "semphr.h"
+#include "nrf.h"
 #include "backlog.h"
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -44,6 +45,40 @@ static atomic_uint filtered, deferred, evicted, trigger=TRIGGER_DEFAULT;
  * first pass took. A pass shorter than a tick still counts when it spans one,
  * so the average holds over many captures. */
 static atomic_uint decoded_captures, first_pass_ms;
+static atomic_bool bench_requested;
+
+/* The nRF52840 leaves its flash cache off after reset. Every instruction
+ * and every model table the decoder reads sits in flash. */
+static void flash_cache(bool on) {
+    NRF_NVMC->ICACHECNF=on ? NVMC_ICACHECNF_CACHEEN_Msk : 0;
+}
+
+/* Decoder task only, since the self-test shares the decoder's workspace:
+ * time the built-in DF17 decode with the flash cache off and on, then once
+ * more with task switching suspended. The CPU cycle counter times that run,
+ * so the difference shows how much of the core the other tasks take. */
+static void bench_decoder(void) {
+    unsigned tenths[2];
+    for (int on=0; on<2; on++) {
+        flash_cache(on);
+        int64_t start=uptime_ms();
+        for (int i=0; i<10; i++) decoder_self_test();
+        tenths[on]=(unsigned)(uptime_ms()-start);
+    }
+    flash_cache(true);
+    CoreDebug->DEMCR|=CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL|=DWT_CTRL_CYCCNTENA_Msk;
+    vTaskSuspendAll();
+    uint32_t start=DWT->CYCCNT;
+    decoder_self_test();
+    uint32_t cycles=DWT->CYCCNT-start;
+    xTaskResumeAll();
+    unsigned alone=(unsigned)((cycles+SystemCoreClock/20000)/(SystemCoreClock/10000));
+    char msg[128];
+    snprintf(msg,sizeof(msg),"SXBENCH self_test_ms cache_off=%u.%u cache_on=%u.%u alone=%u.%u\n",
+             tenths[0]/10,tenths[0]%10,tenths[1]/10,tenths[1]%10,alone/10,alone%10);
+    board_print(msg);
+}
 static unsigned armed_trigger;   /* Radio task: the margin of the current threshold. */
 static atomic_int radio_error, decoder_ok;
 static atomic_bool ready, watching, painted;
@@ -242,6 +277,7 @@ static void decoder_task(void *arg) {
          * neither queue has work left. Check before looking at either one. */
         bool stopped=atomic_load(&sleep_control.phase)==RADIO_STOPPED;
         int64_t now=uptime_ms();
+        if (ok && atomic_exchange(&bench_requested,false)) bench_decoder();
         if (!ok) {
             if (stopped) sleep_decoder_idle(&sleep_control,now);
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -361,6 +397,7 @@ static void console(const Page *last_page) {
             }
             board_print(avr?"SXSTREAM avr\n":"SXSTREAM sx\n");
         }
+        else if (!strcmp(line,"bench")) atomic_store(&bench_requested,true);
         else if (!strcmp(line,"trigger") || !strncmp(line,"trigger ",8)) {
             if (line[7]) {
                 /* Decibels with at most one decimal, in half-dB steps: 6 or 4.5. */
@@ -546,6 +583,7 @@ static void field_task(void *arg) {
 }
 
 void techo_start(void) {
+    flash_cache(true);
     /* A wake press belongs to the previous screen. Ignore that input until
      * release, but let the user work the other control immediately. */
     ignore_button=board_button();
